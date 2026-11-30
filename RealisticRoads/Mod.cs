@@ -15,7 +15,7 @@ namespace RealisticRoads
     {
         // Which source this build is from, in the log, to tell an old or second
         // copy of the mod from the current one. Changed with each tested feature.
-        public const string SourceTag = "review-fixes-tabs-lining";
+        public const string SourceTag = "undo-groups-node-stamps";
 
         public string Name => "Realistic Roads (beta)";
         public string Description => "Plan your roads and add layers to your city: draw a whole route, choose how it crosses everything, stack decks over and under streets.";
@@ -143,6 +143,24 @@ namespace RealisticRoads
             pendingTitle = title;
             pendingMessage = message;
             Log(title + ": " + message);
+        }
+
+        // Any thread (the simulation thread, after undoing a failed build): the
+        // message box, shown on the main thread's next frame (HotkeyHandler).
+        private static volatile bool warnSoon;
+
+        public static void WarnSoon(string title, string message)
+        {
+            WarnAfterLoad(title, message);
+            warnSoon = true;
+        }
+
+        // Main thread, every frame.
+        internal static void ShowSoonWarning()
+        {
+            if (!warnSoon) return;
+            warnSoon = false;
+            ShowPendingWarning();
         }
 
         // Main thread: the same message box, now.

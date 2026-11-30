@@ -351,6 +351,7 @@ namespace RealisticRoads
         {
             ToolActivator.Update();
             ToolActivator.PumpBuilds();
+            Mod.ShowSoonWarning();
             if (!Mod.ToolKeyPressed() || UIView.HasInputFocus()) return;
             ToolActivator.ToggleCurveTool();
         }

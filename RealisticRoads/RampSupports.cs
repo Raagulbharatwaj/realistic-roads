@@ -62,7 +62,10 @@ namespace RealisticRoads
         private const float LinerOut = 0.1f;       // the trench's walls this far outside the track's edge (not in its own walls)
         private static readonly HashSet<ushort> solid = new HashSet<ushort>();   // ramp segments drawn closed (any thread reads)
         private static int wait;
-        private static bool failed;
+        // A part that failed to make (by what it was made for): not tried again
+        // until that changes; logged once. Other parts go on being drawn.
+        private static readonly Dictionary<string, string> broken = new Dictionary<string, string>();
+        private static int scanFailures;
 
         // Any thread (the game asks for node pillars on the simulation thread).
         // A raised node only ramps meet at: its wall pillar (or the walls) stand
@@ -97,31 +100,47 @@ namespace RealisticRoads
                 solid.Clear();
             }
             wait = 0;
-            failed = false;
+            broken.Clear();
+            scanFailures = 0;
         }
 
         // Main thread, every frame (with the deck frames).
         public static void Render(RenderManager.CameraInfo cameraInfo)
         {
-            if (failed) return;
-            try
+            if (--wait <= 0)
             {
-                if (--wait <= 0)
+                wait = ScanFrames;
+                try
                 {
-                    wait = ScanFrames;
                     Scan();
                 }
-                lock (walls)
+                catch (Exception e)
                 {
-                    foreach (var part in walls.Values) DrawPart(part, cameraInfo);
-                    foreach (var part in piers.Values) DrawPart(part, cameraInfo);
-                    foreach (var part in liners.Values) DrawPart(part, cameraInfo);
+                    // Tried again at the next scan; logged the first few times.
+                    if (++scanFailures <= 3) Mod.LogError("Finding the median ramps' walls and pillars failed (tried again)", e);
                 }
+            }
+            lock (walls)
+            {
+                foreach (var part in walls.Values) DrawSafely(part, cameraInfo);
+                foreach (var part in piers.Values) DrawSafely(part, cameraInfo);
+                foreach (var part in liners.Values) DrawSafely(part, cameraInfo);
+            }
+        }
+
+        private static void DrawSafely(Part part, RenderManager.CameraInfo cameraInfo)
+        {
+            if (part.Mesh == null) return;
+            try
+            {
+                DrawPart(part, cameraInfo);
             }
             catch (Exception e)
             {
-                failed = true;
-                Mod.LogError("Drawing the median ramps' walls and pillars failed; they are not drawn", e);
+                // Not drawn again until it is made again (its road changes).
+                Mod.LogError("Drawing a median ramp's wall, pillar or lining (#" + part.Id + ") failed; it is left out", e);
+                UnityEngine.Object.Destroy(part.Mesh);
+                part.Mesh = null;
             }
         }
 
@@ -191,6 +210,8 @@ namespace RealisticRoads
                 });
         }
 
+        private static string KindOf(Dictionary<ushort, Part> parts) => parts == walls ? "walls" : parts == piers ? "pillar" : "lining";
+
         private static void Update(Dictionary<ushort, Part> parts, HashSet<ushort> wanted, Func<ushort, string> key, Func<ushort, Part> make)
         {
             var gone = new List<ushort>();
@@ -206,7 +227,25 @@ namespace RealisticRoads
                 Part part;
                 if (parts.TryGetValue(id, out part) && part.Key == k) continue;
                 if (part != null && part.Mesh != null) UnityEngine.Object.Destroy(part.Mesh);
-                part = make(id);
+                part = null;
+                string brokenKey;
+                if (broken.TryGetValue(KindOf(parts) + id, out brokenKey) && brokenKey == k)
+                {
+                    parts.Remove(id);
+                    continue;   // failed before as it is: not tried again until it changes
+                }
+                try
+                {
+                    part = make(id);
+                    broken.Remove(KindOf(parts) + id);
+                }
+                catch (Exception e)
+                {
+                    var info = (parts == piers ? null : NetManager.instance.m_segments.m_buffer[id].Info);
+                    Mod.LogError("Making the " + KindOf(parts) + " of " + (parts == piers ? "node" : "segment") + " #" + id +
+                                 (info != null ? " (" + info.name + ")" : "") + " failed; left out until it changes", e);
+                    broken[KindOf(parts) + id] = k;
+                }
                 if (part == null)
                 {
                     parts.Remove(id);

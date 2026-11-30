@@ -72,16 +72,56 @@ namespace RealisticRoads
             public readonly List<ushort> Nodes = new List<ushort>();   // nodes we created (not snapped ones)
             public readonly List<Split> Splits = new List<Split>();
             public readonly Stamps Stamps = new Stamps();
-            // Existing nodes we moved (overpass lowering) and where they were.
-            public readonly List<KeyValuePair<ushort, Vector3>> Moves = new List<KeyValuePair<ushort, Vector3>>();
+            // Existing nodes we moved (overpass lowering, a slid bridge end).
+            public readonly List<NodeMove> Moves = new List<NodeMove>();
             // Existing segments whose end directions we turned (a slid node) and what they were.
             public readonly List<Turned> Turns = new List<Turned>();
             public int Paid;                         // construction cost charged (refunded on undo)
             public ItemClass PaidClass;
             public int Group;                        // builds with the same group (not 0) are undone together
+            public int Skipped;                      // existing nodes changed since, left as they are by undo
             // Existing nodes we gave another road (an upgrade) and what they were.
-            public readonly List<KeyValuePair<ushort, NetInfo>> NodeInfos = new List<KeyValuePair<ushort, NetInfo>>();
+            public readonly List<NodeInfoChange> NodeInfos = new List<NodeInfoChange>();
         }
+
+        // An existing node changed by a build: which node it was (its id and
+        // build index: the game reuses a freed id), what it was and what we made
+        // it. Undo puts it back only if it is still that node and still as we left
+        // it (a later change by the player, or another node with the id, is left).
+        private class NodeMove
+        {
+            public ushort Node;
+            public uint BuildIndex;
+            public Vector3 From, To;
+        }
+
+        private class NodeInfoChange
+        {
+            public ushort Node;
+            public uint BuildIndex;
+            public NetInfo From, To;
+        }
+
+        // Simulation thread. Moves an existing node to 'to', recorded in 'build'.
+        private static void MoveExistingNode(Build build, ushort node, Vector3 to)
+        {
+            var net = NetManager.instance;
+            var move = new NodeMove { Node = node, BuildIndex = net.m_nodes.m_buffer[node].m_buildIndex, From = net.m_nodes.m_buffer[node].m_position };
+            net.MoveNode(node, to);
+            move.To = net.m_nodes.m_buffer[node].m_position;
+            build.Moves.Add(move);
+        }
+
+        // Simulation thread. Gives an existing node 'info', recorded in 'build'.
+        private static void SetExistingNodeInfo(Build build, ushort node, NetInfo info)
+        {
+            var net = NetManager.instance;
+            build.NodeInfos.Add(new NodeInfoChange { Node = node, BuildIndex = net.m_nodes.m_buffer[node].m_buildIndex, From = net.m_nodes.m_buffer[node].Info, To = info });
+            SetNodeInfo(node, info);
+        }
+
+        private static bool SameNode(ushort node, uint buildIndex) =>
+            NodeExists(node) && NetManager.instance.m_nodes.m_buffer[node].m_buildIndex == buildIndex;
 
         private struct Turned
         {
@@ -95,12 +135,26 @@ namespace RealisticRoads
         // How many builds can be undone, for the panel's Undo button (any thread).
         public static volatile int UndoCount;
 
+        // The history holds MaxUndo operations: a build, or all the builds of
+        // one group (a median cut's parts, a curve and its parallel line). The
+        // oldest goes whole (all its records), never in part, which would leave
+        // an undo that restores only some of what it built.
         private static void Keep(Build build)
         {
             undoStack.Add(build);
-            if (undoStack.Count > MaxUndo) undoStack.RemoveAt(0);
-            UndoCount = undoStack.Count;
+            var drop = UndoHistory.Evict(Groups(), MaxUndo);
+            for (int i = drop.Count - 1; i >= 0; i--) undoStack.RemoveAt(drop[i]);
+            UndoCount = Operations();
         }
+
+        private static List<int> Groups()
+        {
+            var groups = new List<int>(undoStack.Count);
+            foreach (var b in undoStack) groups.Add(b.Group);
+            return groups;
+        }
+
+        private static int Operations() => UndoHistory.Operations(Groups());
 
         // Builds 'plan' (see RoadPlanner) with 'info'. Builds given the same
         // 'group' (NewGroup) are undone together; 'done' is told on the
@@ -174,8 +228,7 @@ namespace RealisticRoads
                 {
                     ushort node = pair.Key;
                     if (!NodeExists(node)) continue;
-                    build.NodeInfos.Add(new KeyValuePair<ushort, NetInfo>(node, net.m_nodes.m_buffer[node].Info));
-                    SetNodeInfo(node, pair.Value);
+                    SetExistingNodeInfo(build, node, pair.Value);
                 }
                 Keep(build);
                 Mod.Log("Upgraded " + changed + " segment(s) to " + plan.Info.name + ". Ctrl+Z in the tool puts the old road back.");
@@ -305,8 +358,7 @@ namespace RealisticRoads
                             if (s != 0 && segments[s].Info != ground) all = false;
                         }
                         if (!all || nodes[through].Info == ground) continue;
-                        build.NodeInfos.Add(new KeyValuePair<ushort, NetInfo>(through, nodes[through].Info));
-                        SetNodeInfo(through, ground);
+                        SetExistingNodeInfo(build, through, ground);
                     }
                     if (converted > 0) Keep(build);
                     Mod.Log("  " + converted + " segment(s) of the road under the line became " + ground.name + ", to node #" + node +
@@ -424,8 +476,7 @@ namespace RealisticRoads
                             if (s != 0 && SplitRoads.PavedTwinOf(segments[s].Info) != null) byOpen = true;
                         }
                         if (byOpen) continue;
-                        build.NodeInfos.Add(new KeyValuePair<ushort, NetInfo>(node, nodes[node].Info));
-                        SetNodeInfo(node, twin);
+                        SetExistingNodeInfo(build, node, twin);
                     }
                     if (changed > 0) Keep(build);
                     Mod.Log("  Median cut: the gap paved outside the open cut (" + openFrom.ToString("F0") + "-" + openTo.ToString("F0") +
@@ -1427,9 +1478,8 @@ namespace RealisticRoads
                             ushort node = lowering.Nodes[i];
                             if (!NodeExists(node)) continue;
                             Vector3 position = net.m_nodes.m_buffer[node].m_position;
-                            build.Moves.Add(new KeyValuePair<ushort, Vector3>(node, position));
                             position.y = lowering.NodeHeights[i];
-                            net.MoveNode(node, position);
+                            MoveExistingNode(build, node, position);
                             RefreshDirections(node);
                         }
                         continue;
@@ -1847,8 +1897,7 @@ namespace RealisticRoads
         private static void SlideNode(ushort node, Vector3 target, Vector3 tangent, Build build)
         {
             var net = NetManager.instance;
-            build.Moves.Add(new KeyValuePair<ushort, Vector3>(node, net.m_nodes.m_buffer[node].m_position));
-            net.MoveNode(node, target);
+            MoveExistingNode(build, node, target);
             tangent = CurveMath.FlatNormal(tangent);
             if (tangent != Vector3.zero)
                 for (int i = 0; i < 8; i++)
@@ -2063,19 +2112,55 @@ namespace RealisticRoads
                 Mod.Log("Nothing to undo");
                 return;
             }
-            // A build and the ones made with it (a parallel pair), newest first.
-            int group;
-            do
+            // The newest operation: a build, or all of its group (newest first).
+            int group = undoStack[undoStack.Count - 1].Group;
+            if (group != 0)
             {
-                var build = undoStack[undoStack.Count - 1];
-                undoStack.RemoveAt(undoStack.Count - 1);
-                UndoCount = undoStack.Count;
-                Remove(build);
-                Refund(build);
-                Mod.Log("Undo: removed " + build.Segments.Count + " segment(s)" +
-                        (build.Splits.Count > 0 ? " and restored " + build.Splits.Count + " existing segment(s)" : ""));
-                group = build.Group;
-            } while (group != 0 && undoStack.Count > 0 && undoStack[undoStack.Count - 1].Group == group);
+                UndoGroupNow(group);
+                return;
+            }
+            var build = undoStack[undoStack.Count - 1];
+            undoStack.RemoveAt(undoStack.Count - 1);
+            UndoCount = Operations();
+            UndoBuild(build);
+        }
+
+        private static void UndoBuild(Build build)
+        {
+            Remove(build);
+            Refund(build);
+            Mod.Log("Undo: removed " + build.Segments.Count + " segment(s)" +
+                    (build.Splits.Count > 0 ? " and restored " + build.Splits.Count + " existing segment(s)" : "") +
+                    (build.Skipped > 0 ? "; partly: " + build.Skipped + " existing node(s) changed since were left as they are" : ""));
+        }
+
+        // Simulation thread. Every build of 'group' undone, newest first,
+        // wherever it is in the history (nothing of any other operation).
+        private static int UndoGroupNow(int group)
+        {
+            int undone = 0;
+            for (int i = undoStack.Count - 1; i >= 0; i--)
+            {
+                if (undoStack[i].Group != group) continue;
+                var build = undoStack[i];
+                undoStack.RemoveAt(i);
+                UndoBuild(build);
+                undone++;
+            }
+            UndoCount = Operations();
+            return undone;
+        }
+
+        // A multi-part construction that failed: its own parts are removed (and
+        // refunded); no other operation is touched. 'done' is told (simulation
+        // thread, after it is all done) how many parts were removed.
+        public static void UndoGroup(int group, Action<int> done = null)
+        {
+            SimulationManager.instance.AddAction(() =>
+            {
+                int undone = group != 0 ? UndoGroupNow(group) : 0;
+                if (done != null) done(undone);
+            });
         }
 
         // Simulation thread. Removes our segments, then any node we created
@@ -2090,12 +2175,23 @@ namespace RealisticRoads
                 if (build.Stamps.OwnsNode(node) && SegmentCount(node) == 0) net.ReleaseNode(node);
             DeckFrames.Forget(build.Nodes);
 
-            // Existing nodes we lowered go back up.
+            // Existing nodes we moved go back (newest first: a node moved twice
+            // goes back step by step). Not one since changed, or another node now
+            // with its id.
             for (int i = build.Moves.Count - 1; i >= 0; i--)
             {
-                if (!NodeExists(build.Moves[i].Key)) continue;
-                net.MoveNode(build.Moves[i].Key, build.Moves[i].Value);
-                RefreshDirections(build.Moves[i].Key);
+                var move = build.Moves[i];
+                // Still where we put it: across the ground exactly (a move by the
+                // player shows there), up and down loosely (the game may settle a
+                // node on the ground to the terrain).
+                Vector3 now = net.m_nodes.m_buffer[move.Node].m_position;
+                if (!SameNode(move.Node, move.BuildIndex) || CurveMath.FlatDistance(now, move.To) > 0.1f || Mathf.Abs(now.y - move.To.y) > 1.5f)
+                {
+                    build.Skipped++;
+                    continue;
+                }
+                net.MoveNode(move.Node, move.From);
+                RefreshDirections(move.Node);
             }
             // And the roads at a slid node point the way they did.
             for (int i = build.Turns.Count - 1; i >= 0; i--)
@@ -2108,9 +2204,18 @@ namespace RealisticRoads
                 net.UpdateSegment(turn.Segment);
             }
 
-            // Nodes an upgrade gave the new road go back to the old one.
+            // Nodes given another road go back to the old one: if still that node
+            // with the road we gave it.
             for (int i = build.NodeInfos.Count - 1; i >= 0; i--)
-                if (NodeExists(build.NodeInfos[i].Key)) SetNodeInfo(build.NodeInfos[i].Key, build.NodeInfos[i].Value);
+            {
+                var change = build.NodeInfos[i];
+                if (!SameNode(change.Node, change.BuildIndex) || NetManager.instance.m_nodes.m_buffer[change.Node].Info != change.To)
+                {
+                    build.Skipped++;
+                    continue;
+                }
+                SetNodeInfo(change.Node, change.From);
+            }
 
             for (int i = build.Splits.Count - 1; i >= 0; i--)
             {

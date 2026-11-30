@@ -1211,7 +1211,7 @@ namespace RealisticRoads
                 else if (e.keyCode == KeyCode.Z && e.control)
                 {
                     e.Use();
-                    NetworkBuilder.UndoLast();
+                    Undo();
                 }
                 else if (e.keyCode == KeyCode.D && e.control && e.shift)
                 {
@@ -2486,9 +2486,9 @@ namespace RealisticRoads
                 if (pending == waiting) pending = null;
                 if (waiting.Ground != null)
                 {
-                    Mod.WarnNow(waiting.Cut ? "Median cut not built" : "Median ramp road not built",
-                                "Building its next part failed (the log says why). Nothing of it was left built.");
-                    NetworkBuilder.UndoLast();
+                    string what = waiting.Cut ? "Median cut not built" : "Median ramp road not built";
+                    NetworkBuilder.UndoGroup(waiting.Group, removed =>
+                        Mod.WarnSoon(what, "Building its next part failed (the log says why). Nothing of it was left built."));
                 }
             }
             finally
@@ -2692,13 +2692,30 @@ namespace RealisticRoads
             pending = waiting;
         }
 
+        // Ctrl+Z / the Undo button: not while a construction in parts is still
+        // being built (its parts so far would go and the rest be built on them).
+        private void Undo()
+        {
+            if (pending != null)
+            {
+                Mod.Log("Undo: a construction is still being built; undo once it is done");
+                return;
+            }
+            NetworkBuilder.UndoLast();
+        }
+
         // A part can't be built: every part built before it goes (one group).
         private void FailMedian(PendingParallel waiting, string why)
         {
             string what = waiting.Cut ? "Median cut" : "Median ramp road";
             Mod.Log(what + " not built (" + why + "): what was built of it is removed again");
-            Mod.WarnNow(what + " not built", char.ToUpper(why[0]) + why.Substring(1) + ". Nothing of it was left built.");
-            if (waiting.AnyBuilt) NetworkBuilder.UndoLast();
+            // Only its own parts are removed (and refunded), wherever they are in
+            // the history; told once that is done.
+            NetworkBuilder.UndoGroup(waiting.Group, removed =>
+            {
+                Mod.Log(what + " not built: " + removed + " part(s) of it removed again, nothing else touched");
+                Mod.WarnSoon(what + " not built", char.ToUpper(why[0]) + why.Substring(1) + ". Nothing of it was left built.");
+            });
         }
 
         // The full road built before a median ramp's node on open ground: its
@@ -3905,7 +3922,7 @@ namespace RealisticRoads
             {
                 panel.Create();
                 panel.Build = BuildCurrent;
-                panel.Undo = NetworkBuilder.UndoLast;
+                panel.Undo = Undo;
                 panel.Close = () =>
                 {
                     ToolActivator.LeaveMode();
